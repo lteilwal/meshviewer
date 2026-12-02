@@ -1,13 +1,4 @@
-/*
- * win.cpp - application lifecycle, main loop timing, and profiling dispatch
- *
- * what this file does:
- * 1. initializes sdl3 window and hardware accelerated renderer
- * 2. executes main loop measuring frame time, fps, and stage timings
- * 3. renders on-screen mode indicator and profiler overlay
- * 4. handles continuous model rotation toggle in update loop
- * 5. dispatches benchmark suite execution when triggered by user
- */
+// win.cpp - application lifecycle, main loop timing, frame composition (toolbar -> viewport scene -> gui windows)
 
 #include "win.h"
 #include "mesh.h"
@@ -15,44 +6,71 @@
 #include "fileprocessor.h"
 #include "calc.h"
 #include "render.h"
+#include "benchmark.h"
+#include "theme.h"
+#include "viewport.h"
 #include <SDL3/SDL.h>
 #include <chrono>
 #include <iostream>
-#include <iomanip>
 
-// initialize sdl, window, renderer, and load mesh file
+// initialize sdl, window, renderer, gui, preferences and load mesh file
 int SDLApp::launchWindow() {
 	if (!SDL_Init(SDL_INIT_VIDEO)) {
-		SDL_Log("Error creating window");
+		SDL_Log("Error initialising SDL: %s", SDL_GetError());
+		return 1;
 	}
 	mwin = SDL_CreateWindow("MeshViewer", 1280, 720, SDL_WINDOW_RESIZABLE);
-
-	SDL_GetWindowSize(mwin, &renData.w, &renData.h);
+	if (mwin == nullptr) {
+		SDL_Log("Error creating window: %s", SDL_GetError());
+		SDL_Quit();
+		return 1;
+	}
+	// room for the info and settings windows side by side (460 + 330 px plus margins)
+	SDL_SetWindowMinimumSize(mwin, 900, 600);
+	SDL_SetWindowPosition(mwin, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
 
 	mren = SDL_CreateRenderer(mwin, "opengl");
 	if (mren == nullptr) {
-		SDL_Log("Error creating renderer");
+		SDL_Log("Error creating renderer: %s", SDL_GetError());
+		SDL_DestroyWindow(mwin);
+		SDL_Quit();
+		return 1;
 	}
 
+	if (!gui.init(mwin, mren)) {
+		SDL_Log("Error initialising the gui");
+		SDL_DestroyRenderer(mren);
+		SDL_DestroyWindow(mwin);
+		SDL_Quit();
+		return 1;
+	}
+
+	// saved input bindings; defaults if there is no file
+	bool prefsLoaded = loadPreferences(prefs);
+
 	std::string fileName = "mesh.obj";
-	loadFile(fileName, mesh.verts, mesh.edges);
+	loadFile(fileName, mesh);
 
 	// display startup banner and control instructions in console
-	std::cout << "========================================================================\n";
-	std::cout << "                              MESHVIEWER                                \n";
-	std::cout << "========================================================================\n";
-	std::cout << "mesh loaded: " << mesh.verts.size() << " vertices, " << mesh.edges.size() << " edges\n";
-	std::cout << "controls:\n";
-	std::cout << "  [left click + drag] : orbit camera (yaw and pitch)\n";
-	std::cout << "  [mouse wheel]       : zoom camera in and out\n";
-	std::cout << "  [key 'R']           : toggle continuous model rotation (ON/OFF)\n";
-	std::cout << "  [key 'M']           : toggle compute mode (CPU <-> CUDA)\n";
-	std::cout << "  [key 'P']           : toggle on-screen performance overlay\n";
-	std::cout << "  [key 'B']           : run cpu vs cuda benchmark suite (console)\n";
-	std::cout << "========================================================================\n\n";
+	std::cout << "MESHVIEWER\n";
+	std::cout << "mesh loaded: " << mesh.verts.size() << " vertices, " << mesh.edges.size() << " unique edges, "
+		<< mesh.faceCount << " faces\n";
+	std::cout << "preferences: " << (prefsLoaded ? "loaded from " : "defaults (will be saved to ") << preferencesPath() << (prefsLoaded ? "" : ")") << "\n";
+	auto in = [this](Action a) { return bindingName(prefs.get(a)); };
+	std::cout << "controls (change them in Settings): orbit = hold " << in(Action::OrbitDrag) << " and drag | zoom = "
+		<< in(Action::ZoomIn) << " / " << in(Action::ZoomOut) << " | orbit steps = " << in(Action::OrbitLeft) << ", "
+		<< in(Action::OrbitRight) << ", " << in(Action::OrbitUp) << ", " << in(Action::OrbitDown) << " | reset view = "
+		<< in(Action::ResetView) << "\n";
+	std::cout << "toolbar: Rotate (automatic camera orbit), Compute (CPU/CUDA), Info (mesh, profiler, benchmark), Settings\n";
 
 	runTick();
 
+	// shutdown: save preferences, then release gui and sdl objects
+	savePreferences(prefs);
+	gui.shutdown();
+	SDL_DestroyRenderer(mren);
+	SDL_DestroyWindow(mwin);
+	SDL_Quit();
 	return 0;
 }
 
@@ -75,58 +93,102 @@ void SDLApp::runTick() {
 		}
 		frameCount++;
 
-		// execute benchmark suite if triggered from input
+		// write preferences when a binding was changed
+		if (gui.takePreferencesChanged()) {
+			savePreferences(prefs);
+		}
+
+		// run the benchmark requested from the info window. the frame just presented shows "Running...";
+		// the window pauses until the suite finishes, then the next frame shows the results
 		if (renData.runBenchmarkRequested) {
-			runBenchmarkSuite(mesh, renData, 50);
+			benchmarkReport = runBenchmarkSuite(mesh, renData, 50);
 			renData.runBenchmarkRequested = false;
 		}
 	}
 }
 
+InputContext SDLApp::makeInputContext() {
+	InputContext ctx{ renData, prefs, mesh, inputState };
+	ctx.viewport = viewport;
+	ctx.uiWantsMouse = gui.wantsMouse();
+	ctx.uiWantsKeyboard = gui.wantsKeyboard();
+	return ctx;
+}
+
 // poll and process input events
 void SDLApp::Input() {
 	while (SDL_PollEvent(&event)) {
-		if (event.type == SDL_EVENT_WINDOW_RESIZED) {
-			SDL_GetWindowSize(mwin, &renData.w, &renData.h);
+		// the gui sees every event first (hover, clicks, text focus)
+		gui.processEvent(event);
+
+		// while settings waits for a new input, nothing else reacts (except closing the window)
+		if (gui.isCapturing() && event.type != SDL_EVENT_QUIT) {
+			gui.captureEvent(event, prefs);
+			continue;
 		}
-		inputEvent(event, mrunning, renData);
+
+		InputContext ctx = makeInputContext();
+		inputEvent(event, mrunning, ctx);
 	}
 }
 
-// update object transformation
+// advance the automatic camera orbit (the model itself never moves)
 void SDLApp::Update() {
 	auto updateStart = std::chrono::high_resolution_clock::now();
+	float dt = (renData.frameTimeMs > 0.0f) ? (renData.frameTimeMs / 1000.0f) : (1.0f / 60.0f);
 
-	// rotate object continuously when rotation is enabled
-	if (renData.continuousRotation) {
-		float dt = (renData.frameTimeMs > 0.0f) ? (renData.frameTimeMs / 1000.0f) : (1.0f / 60.0f);
-		renData.modelTransform.rotation.y += 30.0f * dt;
-	}
+	updateAutoOrbit(renData, dt);
 
 	auto updateEnd = std::chrono::high_resolution_clock::now();
 	renData.updateTimeMs = std::chrono::duration<float, std::milli>(updateEnd - updateStart).count();
 }
 
-// render scene, on-screen overlay, and measure stage timings
+// lay out the gui, draw the 3d viewport, draw the gui windows, and measure stage timings
 void SDLApp::Render() {
-	// clear screen background
-	SDL_SetRenderDrawColor(mren, 30, 30, 30, 255);
+	// clear the whole window (panels draw their own backgrounds on top)
+	SDL_SetRenderViewport(mren, nullptr);
+	SDL_SetRenderClipRect(mren, nullptr);
+	SDL_SetRenderDrawColor(mren, theme::bg0Hard.r, theme::bg0Hard.g, theme::bg0Hard.b, 255);
 	SDL_RenderClear(mren);
+
+	// build the gui; the area below the toolbar is the 3d viewport (info/settings float on top of it)
+	viewport = gui.build(renData, prefs, mesh, benchmarkReport);
+	renData.w = (int)viewport.w;
+	renData.h = (int)viewport.h;
+
+	// frame the model once on the first frame, when the viewport size is known (later resets come from numpad .)
+	if (needInitialReset) {
+		renData.camera.resetView(mesh.boundRadius, (float)renData.w / (float)renData.h);
+		needInitialReset = false;
+	}
+
+	// draw the scene into the viewport rectangle only
+	SDL_Rect vr = { (int)viewport.x, (int)viewport.y, renData.w, renData.h };
+	SDL_Rect clip = { 0, 0, renData.w, renData.h };   // clip rectangle is relative to the viewport
+	SDL_SetRenderViewport(mren, &vr);
+	SDL_SetRenderClipRect(mren, &clip);
+
+	// world axes (always shown) first so the model draws over them
+	drawAxes(mren, renData.camera, mesh.boundRadius, renData.w, renData.h);
 
 	// transform mesh vertices using active compute mode
 	std::vector<Point2D> screenPoints;
-	transformMeshVertices(mesh, screenPoints, renData);
+	SceneXform xform;
+	transformMeshVertices(mesh, screenPoints, renData, xform);
 
 	// measure draw time for wireframe points and lines
 	auto drawStart = std::chrono::high_resolution_clock::now();
-	SDL_SetRenderDrawColor(mren, 255, 50, 50, 255);
+	SDL_SetRenderDrawColor(mren, theme::yellow.r, theme::yellow.g, theme::yellow.b, 255);
 	renderMeshPoints(mren, screenPoints);
-	renderMeshEdges(mren, mesh, screenPoints);
+	SDL_SetRenderDrawColor(mren, theme::fg.r, theme::fg.g, theme::fg.b, 255);
+	renderMeshEdges(mren, mesh, screenPoints, xform, renData.w, renData.h);
 	auto drawEnd = std::chrono::high_resolution_clock::now();
 	renData.drawTimeMs = std::chrono::duration<float, std::milli>(drawEnd - drawStart).count();
 
-	// render minimal on-screen mode and performance overlay
-	renderOverlay(mren, renData);
+	// back to the full window for the gui
+	SDL_SetRenderViewport(mren, nullptr);
+	SDL_SetRenderClipRect(mren, nullptr);
+	gui.render(mren);
 
 	// measure present time
 	auto presentStart = std::chrono::high_resolution_clock::now();

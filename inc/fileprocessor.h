@@ -1,9 +1,17 @@
+/*
+ * fileprocessor.h - wavefront obj loading
+ *
+ * parses 'v' (positions) and 'f' (faces, stored as unique outline edges).
+ * 'vt' and 'vn' lines are only counted. no sdl dependency.
+ */
+
 #pragma once
-#include <fstream>
-#include <vector>
+#include <iosfwd>
 #include <string>
-#include <point.h>
+#include "mesh.h"
 
-void loadFile(std::string fileName, std::vector<Point3D>& verts, std::vector<std::pair<int, int>>& edges);
+// parse obj text from a stream into mesh (mesh is cleared first). returns false only if the stream is unusable
+bool parseObj(std::istream& in, Mesh& mesh);
 
-void getMesh(std::string buffer, std::vector<Point3D>& verts, std::vector<std::pair<int, int>>& edges);
+// load an obj file from disk into mesh. returns false (and leaves mesh empty) if the file cannot be opened
+bool loadFile(const std::string& fileName, Mesh& mesh);

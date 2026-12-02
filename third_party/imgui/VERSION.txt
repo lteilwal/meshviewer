@@ -1,0 +1,1 @@
+Dear ImGui v1.91.9 (MIT), vendored subset: core + imgui_impl_sdl3 + imgui_impl_sdlrenderer3. Source: https://github.com/ocornut/imgui/releases/tag/v1.91.9

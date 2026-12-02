@@ -19,3 +19,8 @@ CMakeCache.txt
 # Assets
 *.obj
 *.mtl
+
+# Markdowns
+CLAUDE.md
+PLAN.md
+EXPLANATION.md

@@ -1,12 +1,4 @@
-/*
- * kernelCalc.cu - cuda vertex transformation kernel and memory transfer timing
- *
- * what this file does:
- * 1. defines cuda device kernel to transform 3d vertices to 2d screen points in parallel
- * 2. manages gpu device memory allocation and deallocation
- * 3. measures separate timings for host-to-device copy, kernel execution, and device-to-host copy
- * 4. validates cuda execution status and returns transformed 2d points
- */
+// kernelCalc.cu - vertex transformation kernel
 
 #include "kernelCalc.h"
 #include <cuda_runtime.h>
@@ -16,7 +8,7 @@
 #include <iostream>
 
 // cuda kernel executing parallel matrix multiplication and screen mapping for each vertex
-__global__ void calcPointsKernel(const Point3D* dVerts3D, Point2D* dVerts2D, Mat4 mvp, int w, int h, int n) {
+__global__ void calcPointsKernel(const Point3D* dVerts3D, Point2D* dVerts2D, Mat4 mvp, int w, int h, float nearW, int n) {
 	// calculate global thread index
 	int i = blockIdx.x * blockDim.x + threadIdx.x;
 
@@ -28,8 +20,8 @@ __global__ void calcPointsKernel(const Point3D* dVerts3D, Point2D* dVerts2D, Mat
 		float y = mvp.m[1][0] * in.x + mvp.m[1][1] * in.y + mvp.m[1][2] * in.z + mvp.m[1][3];
 		float wClip = mvp.m[3][0] * in.x + mvp.m[3][1] * in.y + mvp.m[3][2] * in.z + mvp.m[3][3];
 
-		// check if vertex is in front of camera
-		if (wClip > 0.001f) {
+		// check if vertex is in front of the near plane (clip w equals distance along the view axis)
+		if (wClip >= nearW) {
 			// perspective division to normalized device coordinates
 			float ndcX = x / wClip;
 			float ndcY = y / wClip;
@@ -47,7 +39,7 @@ __global__ void calcPointsKernel(const Point3D* dVerts3D, Point2D* dVerts2D, Mat
 }
 
 // host function to launch cuda kernel and measure execution stages
-int kernelLaunchCalc(const std::vector<Point3D>& verts3D, std::vector<Point2D>& verts2D, const Mat4& mvp, int w, int h, GpuTimings* timings) {
+int kernelLaunchCalc(const std::vector<Point3D>& verts3D, std::vector<Point2D>& verts2D, const Mat4& mvp, int w, int h, float nearW, GpuTimings* timings) {
 	int vertCount = (int)verts3D.size();
 	if (vertCount == 0) {
 		return 0;
@@ -91,7 +83,7 @@ int kernelLaunchCalc(const std::vector<Point3D>& verts3D, std::vector<Point2D>& 
 
 	// measure cuda kernel execution time
 	auto kernelStart = std::chrono::high_resolution_clock::now();
-	calcPointsKernel<<<blocks, tpb>>>(dVerts3D, dVerts2D, mvp, w, h, vertCount);
+	calcPointsKernel<<<blocks, tpb>>>(dVerts3D, dVerts2D, mvp, w, h, nearW, vertCount);
 	err = cudaGetLastError();
 	if (err != cudaSuccess) {
 		std::cerr << "[CUDA Error] Kernel launch failed: " << cudaGetErrorString(err) << "\n";

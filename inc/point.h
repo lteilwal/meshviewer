@@ -1,10 +1,5 @@
 /*
- * point.h - 2d and 3d coordinate point structures
- *
- * what this file does:
- * 1. defines point3d for holding 3d coordinates (x, y, z)
- * 2. defines point2d for holding 2d screen coordinates (x, y)
- * 3. adds cuda device compatibility qualifiers so structs can be used in cuda kernels
+ * point.h - 2d and 3d coordinate point structures with cuda device compatibility
  */
 
 #pragma once

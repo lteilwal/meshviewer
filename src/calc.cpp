@@ -1,23 +1,9 @@
-/*
- * calc.cpp - matrix transformations, cpu vertex processing, and benchmark suite
- *
- * what this file does:
- * 1. implements 4x4 matrix operations (multiply, translate, rotate, scale, perspective)
- * 2. calculates model and view matrices for object and camera
- * 3. transforms 3d vertices on cpu with perspective division and screen mapping
- * 4. runs comparative cpu vs cuda benchmarks across multiple workload sizes
- * 5. calculates speedup ratios and prints formatted benchmark results to console
- */
+// calc.cpp - matrix transformations, orbit camera, projection setup, clipping, cpu vertex processing
 
 #include "calc.h"
-#include "mesh.h"
-#include "renderdata.h"
-#include "kernelCalc.h"
-#include <cmath>
+#include <algorithm>
 #include <chrono>
-#include <iostream>
-#include <iomanip>
-#include <string>
+#include <cmath>
 
 static const float PI = 3.14159265359f;
 
@@ -113,6 +99,12 @@ Mat4 Mat4::makePerspective(float fovDeg, float aspect, float nearZ, float farZ) 
 	res.m[3][2] = -1.0f;
 	return res;
 }
+/*
+ *   [  1 / (aspect * tanHalfFov) ,        0       ,                0                ,                  0                   ]
+ *   [             0              , 1 / tanHalfFov ,                0                ,                  0                   ]
+ *   [             0              ,        0       , -(farZ + nearZ) / (farZ - nearZ), -(2 * farZ * nearZ) / (farZ - nearZ) ]
+ *   [             0              ,        0       ,               -1                ,                  0                   ]
+ */
 
 // compute model matrix from position, rotation, and scale
 Mat4 Transform::getModelMatrix() const {
@@ -128,46 +120,187 @@ Mat4 Transform::getModelMatrix() const {
 	return model;
 }
 
-// compute view matrix from camera orbit parameters
+// compute view matrix from camera orbit parameters.
+// view = T(0,0,-d) * Rx(pitch) * Ry(-yaw)
+// (inverse of the camera placement eye = Ry(yaw) * Rx(-pitch) * (0,0,d); the orbit centre is the origin)
 Mat4 Camera::getViewMatrix() const {
-	Mat4 tTarget = Mat4::makeTranslation(-target.x, -target.y, -target.z);
 	Mat4 rYaw = Mat4::makeRotateY(-yaw);
-	Mat4 rPitch = Mat4::makeRotateX(-pitch);
+	Mat4 rPitch = Mat4::makeRotateX(pitch);
 	Mat4 tDist = Mat4::makeTranslation(0.0f, 0.0f, -distance);
 
 	// combine camera transformations
-	Mat4 view = Mat4::multiply(tDist, Mat4::multiply(rPitch, Mat4::multiply(rYaw, tTarget)));
-	return view;
+	return Mat4::multiply(tDist, Mat4::multiply(rPitch, rYaw));
 }
 
-// transform a single 3d point using matrix
-bool transformPoint(const Mat4& mat, const Point3D& in, Point3D& out) {
-	float x = mat.m[0][0] * in.x + mat.m[0][1] * in.y + mat.m[0][2] * in.z + mat.m[0][3];
-	float y = mat.m[1][0] * in.x + mat.m[1][1] * in.y + mat.m[1][2] * in.z + mat.m[1][3];
-	float z = mat.m[2][0] * in.x + mat.m[2][1] * in.y + mat.m[2][2] * in.z + mat.m[2][3];
-	float w = mat.m[3][0] * in.x + mat.m[3][1] * in.y + mat.m[3][2] * in.z + mat.m[3][3];
+static const float DEG2RAD = 3.14159265359f / 180.0f;
 
-	// discard points behind camera
-	if (w <= 0.001f) {
+Point3D Camera::eyePosition() const {
+	float yawR = yaw * DEG2RAD;
+	float pitchR = pitch * DEG2RAD;
+	return Point3D(
+		distance * cosf(pitchR) * sinf(yawR),
+		distance * sinf(pitchR),
+		distance * cosf(pitchR) * cosf(yawR));
+}
+
+void Camera::orbit(float dYawDeg, float dPitchDeg) {
+	yaw += dYawDeg;
+	pitch += dPitchDeg;
+	pitch = std::max(-kMaxPitchDeg, std::min(kMaxPitchDeg, pitch));
+}
+
+void Camera::zoom(float factor, float minDist, float maxDist) {
+	distance = std::max(minDist, std::min(maxDist, distance * factor));
+}
+
+void Camera::resetView(float boundRadius, float aspect) {
+	yaw = 45.0f;
+	pitch = kIsoPitchDeg;
+	distance = fitDistance(boundRadius, aspect);
+}
+
+float fitDistance(float boundRadius, float aspect) {
+	if (boundRadius <= 0.0f) {
+		return 25.0f;
+	}
+	if (aspect < 0.01f) {
+		aspect = 0.01f;
+	}
+	// the sphere must fit the narrower of the vertical and horizontal half-angles
+	float halfV = kFovDeg * 0.5f * DEG2RAD;
+	float halfH = atanf(aspect * tanf(halfV));
+	float halfMin = std::min(halfV, halfH);
+	return 1.1f * boundRadius / sinf(halfMin);
+}
+
+float minZoomDistance(float boundRadius) {
+	return (boundRadius > 0.0f) ? 0.05f * boundRadius : 1.0f;
+}
+
+float maxZoomDistance(float boundRadius) {
+	return (boundRadius > 0.0f) ? boundRadius * 100.0f : 1000.0f;
+}
+
+ProjectionPlanes computeProjectionPlanes(const Camera& camera, float boundRadius) {
+	ProjectionPlanes p;
+	p.nearZ = (boundRadius > 0.0f) ? 0.01f * boundRadius : 0.1f;
+	p.farZ = std::max(p.nearZ * 10.0f, (camera.distance + 2.0f * boundRadius) * 2.0f);
+	return p;
+}
+
+Mat4 computeMVP(const Transform& model, const Camera& camera, float aspect, float boundRadius, float* nearOut) {
+	Mat4 viewProj = computeViewProj(camera, aspect, boundRadius, nearOut);
+	return Mat4::multiply(viewProj, model.getModelMatrix());
+}
+
+Mat4 computeViewProj(const Camera& camera, float aspect, float boundRadius, float* nearOut) {
+	ProjectionPlanes planes = computeProjectionPlanes(camera, boundRadius);
+	if (nearOut != nullptr) {
+		*nearOut = planes.nearZ;
+	}
+	Mat4 proj = Mat4::makePerspective(kFovDeg, aspect, planes.nearZ, planes.farZ);
+	return Mat4::multiply(proj, camera.getViewMatrix());
+}
+
+static void clipXYZW(const Mat4& mvp, const Point3D& p, float out[4]) {
+	for (int r = 0; r < 4; r++) {
+		out[r] = mvp.m[r][0] * p.x + mvp.m[r][1] * p.y + mvp.m[r][2] * p.z + mvp.m[r][3];
+	}
+}
+
+// perspective divide and viewport mapping (no clamping: callers clip the 2d segment instead)
+static Point2D clipToScreen(const float c[4], int w, int h) {
+	Point2D s;
+	s.x = (c[0] / c[3] + 1.0f) * 0.5f * (float)w;
+	s.y = (1.0f - c[1] / c[3]) * 0.5f * (float)h;
+	return s;
+}
+
+bool projectToScreen(const Mat4& mvp, const Point3D& p, float nearW, int w, int h, Point2D& out) {
+	float c[4];
+	clipXYZW(mvp, p, c);
+	if (c[3] < nearW) {
 		return false;
 	}
-
-	out.x = x / w;
-	out.y = y / w;
-	out.z = z / w;
+	out = clipToScreen(c, w, h);
 	return true;
 }
 
-// map normalized device coordinates to screen pixels
-Point2D screenMap(const Point3D& ndc, int w, int h) {
-	Point2D coord;
-	coord.x = (ndc.x + 1.0f) * 0.5f * (float)w;
-	coord.y = (1.0f - ndc.y) * 0.5f * (float)h;
-	return coord;
+bool clipSegmentToRect(Point2D& a, Point2D& b, float xmin, float ymin, float xmax, float ymax) {
+	// points on the segment: p(t) = a + t * (b - a), t in [0, 1]. each rectangle side gives one
+	// inequality p * dir <= q; entering sides raise t0, leaving sides lower t1.
+	float dx = b.x - a.x;
+	float dy = b.y - a.y;
+	float p[4] = { -dx, dx, -dy, dy };
+	float q[4] = { a.x - xmin, xmax - a.x, a.y - ymin, ymax - a.y };
+	float t0 = 0.0f;
+	float t1 = 1.0f;
+	for (int i = 0; i < 4; i++) {
+		if (p[i] == 0.0f) {
+			if (q[i] < 0.0f) {
+				return false;   // parallel to this side and outside it
+			}
+			continue;
+		}
+		float t = q[i] / p[i];
+		if (p[i] < 0.0f) {
+			t0 = std::max(t0, t);
+		}
+		else {
+			t1 = std::min(t1, t);
+		}
+		if (t0 > t1) {
+			return false;
+		}
+	}
+	Point2D a0 = a;
+	a = Point2D(a0.x + t0 * dx, a0.y + t0 * dy);
+	b = Point2D(a0.x + t1 * dx, a0.y + t1 * dy);
+	return true;
+}
+
+bool clipSegmentToViewport(Point2D& a, Point2D& b, int w, int h) {
+	const float margin = 4.0f;
+	return clipSegmentToRect(a, b, -margin, -margin, (float)w + margin, (float)h + margin);
+}
+
+bool clipSegmentToScreen(const Mat4& mvp, const Point3D& a, const Point3D& b, float nearW, int w, int h, Point2D& outA, Point2D& outB) {
+	float ca[4], cb[4];
+	clipXYZW(mvp, a, ca);
+	clipXYZW(mvp, b, cb);
+
+	bool aIn = ca[3] >= nearW;
+	bool bIn = cb[3] >= nearW;
+	if (!aIn && !bIn) {
+		return false;
+	}
+
+	// replace the endpoint behind the near plane by the point where the segment crosses w = nearW.
+	// clip-space coordinates are affine in the segment parameter, so interpolating them linearly is exact.
+	if (!aIn) {
+		float t = (nearW - ca[3]) / (cb[3] - ca[3]);
+		for (int i = 0; i < 4; i++) {
+			ca[i] = ca[i] + t * (cb[i] - ca[i]);
+		}
+		ca[3] = nearW;
+	}
+	else if (!bIn) {
+		float t = (nearW - cb[3]) / (ca[3] - cb[3]);
+		for (int i = 0; i < 4; i++) {
+			cb[i] = cb[i] + t * (ca[i] - cb[i]);
+		}
+		cb[3] = nearW;
+	}
+
+	// both ends are now in front of the eye, so the projected segment is a straight 2d segment:
+	// clipping it in pixel space keeps the exact direction
+	outA = clipToScreen(ca, w, h);
+	outB = clipToScreen(cb, w, h);
+	return clipSegmentToViewport(outA, outB, w, h);
 }
 
 // transform vertex buffer on cpu and measure execution time
-float transformVerticesCPU(const std::vector<Point3D>& verts3D, std::vector<Point2D>& verts2D, const Mat4& mvp, int w, int h) {
+float transformVerticesCPU(const std::vector<Point3D>& verts3D, std::vector<Point2D>& verts2D, const Mat4& mvp, int w, int h, float nearW) {
 	size_t count = verts3D.size();
 	verts2D.resize(count);
 
@@ -179,10 +312,9 @@ float transformVerticesCPU(const std::vector<Point3D>& verts3D, std::vector<Poin
 		const Point3D& in = verts3D[i];
 		float x = mvp.m[0][0] * in.x + mvp.m[0][1] * in.y + mvp.m[0][2] * in.z + mvp.m[0][3];
 		float y = mvp.m[1][0] * in.x + mvp.m[1][1] * in.y + mvp.m[1][2] * in.z + mvp.m[1][3];
-		float z = mvp.m[2][0] * in.x + mvp.m[2][1] * in.y + mvp.m[2][2] * in.z + mvp.m[2][3];
 		float wClip = mvp.m[3][0] * in.x + mvp.m[3][1] * in.y + mvp.m[3][2] * in.z + mvp.m[3][3];
 
-		if (wClip > 0.001f) {
+		if (wClip >= nearW) {
 			float ndcX = x / wClip;
 			float ndcY = y / wClip;
 			verts2D[i].x = (ndcX + 1.0f) * 0.5f * (float)w;
@@ -197,110 +329,4 @@ float transformVerticesCPU(const std::vector<Point3D>& verts3D, std::vector<Poin
 	// record end timestamp for cpu execution
 	auto end = std::chrono::high_resolution_clock::now();
 	return std::chrono::duration<float, std::milli>(end - start).count();
-}
-
-// benchmark helper function for a specific vertex list
-static void benchmarkWorkload(const std::string& label, const std::vector<Point3D>& verts, const Mat4& mvp, int w, int h, int iterations) {
-	std::vector<Point2D> cpuOut;
-	std::vector<Point2D> gpuOut;
-
-	// warm-up iterations
-	for (int i = 0; i < 5; i++) {
-		transformVerticesCPU(verts, cpuOut, mvp, w, h);
-		kernelLaunchCalc(verts, gpuOut, mvp, w, h, nullptr);
-	}
-
-	float totalCpuMs = 0.0f;
-	float totalH2DMs = 0.0f;
-	float totalKernelMs = 0.0f;
-	float totalD2HMs = 0.0f;
-
-	// run timed benchmark iterations
-	for (int i = 0; i < iterations; i++) {
-		totalCpuMs += transformVerticesCPU(verts, cpuOut, mvp, w, h);
-
-		GpuTimings timings;
-		kernelLaunchCalc(verts, gpuOut, mvp, w, h, &timings);
-		totalH2DMs += timings.h2dMs;
-		totalKernelMs += timings.kernelMs;
-		totalD2HMs += timings.d2hMs;
-	}
-
-	// calculate average timings per iteration
-	float avgCpu = totalCpuMs / (float)iterations;
-	float avgH2D = totalH2DMs / (float)iterations;
-	float avgKernel = totalKernelMs / (float)iterations;
-	float avgD2H = totalD2HMs / (float)iterations;
-	float avgGpuTotal = avgH2D + avgKernel + avgD2H;
-
-	// calculate speedup ratios
-	float totalSpeedup = (avgGpuTotal > 0.0f) ? (avgCpu / avgGpuTotal) : 0.0f;
-	float kernelSpeedup = (avgKernel > 0.0f) ? (avgCpu / avgKernel) : 0.0f;
-
-	// print row of benchmark results
-	std::cout << std::left << std::setw(20) << label
-		<< std::right << std::setw(10) << verts.size()
-		<< std::setw(15) << std::fixed << std::setprecision(3) << avgCpu
-		<< std::setw(18) << std::fixed << std::setprecision(3) << avgGpuTotal
-		<< std::setw(13) << std::fixed << std::setprecision(3) << avgH2D
-		<< std::setw(15) << std::fixed << std::setprecision(3) << avgKernel
-		<< std::setw(13) << std::fixed << std::setprecision(3) << avgD2H
-		<< std::setw(17) << std::fixed << std::setprecision(2) << kernelSpeedup << "x"
-		<< std::setw(16) << std::fixed << std::setprecision(2) << totalSpeedup << "x"
-		<< "\n";
-}
-
-// execute full benchmark suite on loaded mesh and scaled workloads
-void runBenchmarkSuite(const Mesh& mesh, const rData& rd, int iterations) {
-	// calculate current model view projection matrix
-	Mat4 model = rd.modelTransform.getModelMatrix();
-	Mat4 view = rd.camera.getViewMatrix();
-	float aspect = (float)rd.w / (float)rd.h;
-	Mat4 proj = Mat4::makePerspective(60.0f, aspect, 0.1f, 500.0f);
-	Mat4 mvp = Mat4::multiply(proj, Mat4::multiply(view, model));
-
-	std::cout << "\n========================================================================================================\n";
-	std::cout << "                             CPU vs CUDA BENCHMARK & PERFORMANCE PROFILE                                \n";
-	std::cout << "========================================================================================================\n";
-	std::cout << "iterations per test: " << iterations << " | window size: " << rd.w << "x" << rd.h << "\n";
-	std::cout << "loaded mesh vertex count: " << mesh.verts.size() << " | edge count: " << mesh.edges.size() << "\n\n";
-
-	// print table header
-	std::cout << std::left << std::setw(20) << "workload"
-		<< std::right << std::setw(10) << "vertices"
-		<< std::setw(15) << "CPU (ms)"
-		<< std::setw(18) << "GPU total (ms)"
-		<< std::setw(13) << "H->D (ms)"
-		<< std::setw(15) << "Kernel (ms)"
-		<< std::setw(13) << "D->H (ms)"
-		<< std::setw(17) << "Kernel speedup"
-		<< std::setw(16) << "Total speedup"
-		<< "\n";
-	std::cout << std::string(137, '-') << "\n";
-
-	// benchmark loaded mesh
-	if (!mesh.verts.empty()) {
-		benchmarkWorkload("loaded mesh", mesh.verts, mvp, rd.w, rd.h, iterations);
-	}
-
-	// test multiple synthetic workload sizes for scaling analysis
-	std::vector<int> workloadSizes = {
-	1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000, 9000, 10000,
-	20000, 30000, 40000, 50000,	75000, 100000, 200000, 300000, 400000, 500000
-	};
-
-	for (int size : workloadSizes) {
-		std::vector<Point3D> syntheticVerts(size);
-		for (int i = 0; i < size; i++) {
-			float fi = (float)i;
-			syntheticVerts[i] = Point3D(sinf(fi) * 10.0f, cosf(fi) * 10.0f, sinf(fi * 0.5f) * 10.0f);
-		}
-		std::string label = "synthetic (" + std::to_string(size / 1000) + "k)";
-		benchmarkWorkload(label, syntheticVerts, mvp, rd.w, rd.h, iterations);
-	}
-
-	std::cout << "========================================================================================================\n";
-	std::cout << "note: total speedup = cpu time / (h->d + kernel + d->h)\n";
-	std::cout << "note: kernel speedup = cpu time / kernel time\n";
-	std::cout << "========================================================================================================\n\n";
 }

@@ -2,6 +2,5 @@
 
 int main() {
 	SDLApp app;
-	app.launchWindow();
-	return 0;
+	return app.launchWindow();
 }

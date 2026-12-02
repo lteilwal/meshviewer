@@ -1,12 +1,5 @@
 /*
- * renderdata.h - rendering context, camera, and profiling data
- *
- * what this file does:
- * 1. holds viewport dimensions and camera state
- * 2. holds model transformation properties
- * 3. holds compute mode selection (cpu vs gpu)
- * 4. holds continuous rotation state toggle
- * 5. holds runtime timing and profiling metrics for benchmarking
+ * renderdata.h - rendering context, camera and other metrics
  */
 
 #pragma once
@@ -15,19 +8,19 @@
 
 // rendering context and profiling data container
 struct rData {
-	// window dimensions
+	// viewport dimensions in pixels (the 3d area, not the whole window). set by the gui layout every frame
 	int w = 1280;
 	int h = 720;
 
-	// model transformation and camera view state
+	// model transformation (never changed by the viewer: navigation only moves the camera) and camera state
 	Transform modelTransform;
 	Camera camera;
 
 	// active compute mode for vertex transformations
 	computeMode mode = computeMode::CPU;
 
-	// continuous model rotation flag
-	bool continuousRotation = true;
+	// automatic camera orbit around the object (rotate toggle; off by default, switched off by manual navigation)
+	bool continuousRotation = false;
 
 	// runtime profiler metrics
 	float frameTimeMs = 0.0f;
@@ -43,7 +36,6 @@ struct rData {
 	float gpuD2HMs = 0.0f;
 	float gpuTotalMs = 0.0f;
 
-	// flags for toggling profiling output and triggering benchmark suite
-	bool showProfiling = false;
+	// set by the info window's benchmark button; the main loop runs the suite after the current frame
 	bool runBenchmarkRequested = false;
 };
