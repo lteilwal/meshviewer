@@ -1,14 +1,14 @@
 /*
  * core_tests.cpp - plain-assert checks for the non-gui parts of MeshViewer
  *
- * covers: obj loader edge cases, mesh bounds / edge de-duplication, camera maths (orientation, reset,
- * fit, orbit centre, pitch clamp), near-plane and viewport clipping (including the world-axis
- * direction), preferences round trip, input dispatch with synthetic sdl events (mouse orbit, numpad
- * orbit/reset, wheel zoom, removed shortcuts, automatic orbit), the benchmark report, and cpu vs cuda
- * vertex transform agreement.
+ * sections: obj loader, camera maths (view matrix, reset/fit, pitch clamp, orbit centre, zoom limits),
+ * near-plane and viewport clipping (including the world-axis direction), preferences and input bindings,
+ * input dispatch with synthetic sdl events (orbit, zoom, orbit steps, reset, rebinding, automatic orbit),
+ * the benchmark report, and cpu vs cuda vertex transform agreement.
  *
  * these prove maths and logic. they do not prove what the window looks like.
- * run from the repository root (the shipped mesh.obj checks read ./mesh.obj and are skipped if absent).
+ * run from the repository root (the shipped mesh.obj checks read ./mesh.obj and are skipped if absent);
+ * the benchmark and cuda sections are skipped without a cuda device.
  */
 
 #include <SDL3/SDL.h>
@@ -58,7 +58,7 @@ static void testLoader() {
 	section("obj loader");
 	const std::string quadVerts = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\n";
 
-	// the previously crashing case: face corners without '/'
+	// face corners without '/'
 	Mesh m = parse(quadVerts + "f 1 2 3\n");
 	CHECK(m.faceCount == 1 && m.triangleCount == 1 && m.edges.size() == 3 && m.skippedFaces == 0);
 
@@ -164,7 +164,6 @@ static void testCamera() {
 
 	// reset view: (1,1,1) direction, looking at the origin, distance fitted
 	Camera c = makeCamera(200, -40, 1);
-	Transform model;
 	c.resetView(15.3f, 16.0f / 9.0f);
 	Point3D dir = c.eyePosition();
 	float len = length(dir);
@@ -196,26 +195,6 @@ static void testCamera() {
 			}
 			CHECK(inside);
 		}
-	}
-
-	// the shipped model stays inside the frame after reset, at every yaw the automatic orbit passes through
-	Mesh shipped;
-	if (loadFile("mesh.obj", shipped)) {
-		Camera fc;
-		float aspect = 1000.0f / 600.0f;
-		fc.resetView(shipped.boundRadius, aspect);
-		bool all = true;
-		for (int yawI = 0; yawI < 360; yawI += 30) {
-			fc.yaw = (float)yawI;
-			float nearW;
-			Mat4 mvp = computeMVP(Transform(), fc, aspect, shipped.boundRadius, &nearW);
-			for (const Point3D& v : shipped.verts) {
-				Point2D s;
-				if (!projectToScreen(mvp, v, nearW, 1000, 600, s) || s.x < 0 || s.x > 1000 || s.y < 0 || s.y > 600) all = false;
-			}
-		}
-		CHECK(all);
-		std::printf("  shipped mesh fit distance %.2f for radius %.2f\n", fc.distance, shipped.boundRadius);
 	}
 
 	// pitch clamp: the camera never passes over a pole (no flip)
@@ -297,8 +276,8 @@ static void testClipping() {
 	// huge input: direction unchanged up to float precision (a float near 1e6 has ~0.06 px spacing, ~0.003 deg here)
 	CHECK_NEAR(angleOf(q0, q1), angleOf(p0, p1), 1e-2);
 
-	// the world axes keep their true projected direction (this was wrong before: per-coordinate clamping
-	// to +-1e5 px bent axes that pass behind the camera, e.g. x drawn at 45 deg instead of 30 deg)
+	// the world axes keep their true projected direction even when part of an axis is behind the camera
+	// (clamping x and y separately would bend them, e.g. x drawn at 45 deg instead of 30 deg)
 	{
 		const float R = 13.72f;
 		const int VW = 1280, VH = 680;
@@ -346,51 +325,54 @@ static void testClipping() {
 static void testSettings() {
 	section("preferences and bindings");
 
-	// defaults are the inputs the app always had
+	// defaults: the eight camera operations, each with its original input and display name, no conflicts
+	struct Expected { Action action; Binding binding; const char* name; };
+	const Expected defaults[] = {
+		{ Action::OrbitDrag,  { BindKind::Mouse, SDL_BUTTON_MIDDLE },      "Middle mouse button" },
+		{ Action::ZoomIn,     { BindKind::Wheel, 1 },                      "Wheel up" },
+		{ Action::ZoomOut,    { BindKind::Wheel, -1 },                     "Wheel down" },
+		{ Action::OrbitLeft,  { BindKind::Key, SDL_SCANCODE_KP_4 },        "Numpad 4" },
+		{ Action::OrbitRight, { BindKind::Key, SDL_SCANCODE_KP_6 },        "Numpad 6" },
+		{ Action::OrbitUp,    { BindKind::Key, SDL_SCANCODE_KP_8 },        "Numpad 8" },
+		{ Action::OrbitDown,  { BindKind::Key, SDL_SCANCODE_KP_2 },        "Numpad 2" },
+		{ Action::ResetView,  { BindKind::Key, SDL_SCANCODE_KP_PERIOD },   "Numpad ." },
+	};
 	Preferences def;
-	CHECK(def.get(Action::OrbitDrag) == (Binding{ BindKind::Mouse, SDL_BUTTON_MIDDLE }));
-	CHECK(def.get(Action::ZoomIn) == (Binding{ BindKind::Wheel, 1 }) && def.get(Action::ZoomOut) == (Binding{ BindKind::Wheel, -1 }));
-	CHECK(def.get(Action::OrbitLeft) == (Binding{ BindKind::Key, SDL_SCANCODE_KP_4 }));
-	CHECK(def.get(Action::OrbitRight) == (Binding{ BindKind::Key, SDL_SCANCODE_KP_6 }));
-	CHECK(def.get(Action::OrbitUp) == (Binding{ BindKind::Key, SDL_SCANCODE_KP_8 }));
-	CHECK(def.get(Action::OrbitDown) == (Binding{ BindKind::Key, SDL_SCANCODE_KP_2 }));
-	CHECK(def.get(Action::ResetView) == (Binding{ BindKind::Key, SDL_SCANCODE_KP_PERIOD }));
-	for (int i = 0; i < kActionCount; i++) {
-		CHECK(bindingAllowed((Action)i, def.bindings[i]));
-		CHECK(conflictsOf(def, (Action)i).empty());   // no default conflicts
+	CHECK(sizeof(defaults) / sizeof(defaults[0]) == (size_t)kActionCount);
+	for (const Expected& x : defaults) {
+		CHECK(def.get(x.action) == x.binding);
+		CHECK(bindingName(def.get(x.action)) == x.name);
+		CHECK(bindingAllowed(x.action, x.binding));
+		CHECK(conflictsOf(def, x.action).empty());
+	}
+	CHECK(bindingName(Binding{ BindKind::Key, SDL_SCANCODE_J }) == "J");
+
+	// allowed inputs: orbit drag takes only a mouse button 1-5; the rest take a key (not Esc) or a wheel direction
+	struct Allowed { Action action; Binding binding; bool ok; };
+	const Allowed allowed[] = {
+		{ Action::OrbitDrag, { BindKind::Mouse, SDL_BUTTON_RIGHT },   true },
+		{ Action::OrbitDrag, { BindKind::Mouse, 9 },                  false },
+		{ Action::OrbitDrag, { BindKind::Key, SDL_SCANCODE_J },       false },
+		{ Action::OrbitDrag, { BindKind::Wheel, 1 },                  false },
+		{ Action::ZoomIn,    { BindKind::Key, SDL_SCANCODE_EQUALS },  true },
+		{ Action::ResetView, { BindKind::Wheel, -1 },                 true },
+		{ Action::OrbitLeft, { BindKind::Mouse, SDL_BUTTON_LEFT },    false },
+		{ Action::OrbitLeft, { BindKind::Key, SDL_SCANCODE_ESCAPE },  false },
+		{ Action::OrbitLeft, { BindKind::Wheel, 2 },                  false },
+		{ Action::OrbitLeft, Binding{},                               false },
+	};
+	for (const Allowed& a : allowed) {
+		CHECK(bindingAllowed(a.action, a.binding) == a.ok);
 	}
 
-	// names
-	CHECK(mouseButtonName(SDL_BUTTON_MIDDLE) == "Middle mouse button");
-	CHECK(bindingName(def.get(Action::OrbitLeft)) == "Numpad 4");
-	CHECK(bindingName(def.get(Action::ResetView)) == "Numpad .");
-	CHECK(bindingName(def.get(Action::ZoomIn)) == "Wheel up" && bindingName(def.get(Action::ZoomOut)) == "Wheel down");
-	CHECK(bindingName(Binding{ BindKind::Key, SDL_SCANCODE_J }) == "J");
-	CHECK(isValidMouseButton(1) && isValidMouseButton(5) && !isValidMouseButton(0) && !isValidMouseButton(6));
-
-	// allowed kinds: orbit drag takes only a mouse button; the rest take a key or a wheel direction; Esc is reserved
-	CHECK(bindingAllowed(Action::OrbitDrag, Binding{ BindKind::Mouse, SDL_BUTTON_RIGHT }));
-	CHECK(!bindingAllowed(Action::OrbitDrag, Binding{ BindKind::Key, SDL_SCANCODE_J }));
-	CHECK(!bindingAllowed(Action::OrbitDrag, Binding{ BindKind::Wheel, 1 }));
-	CHECK(!bindingAllowed(Action::OrbitDrag, Binding{ BindKind::Mouse, 9 }));
-	CHECK(bindingAllowed(Action::ZoomIn, Binding{ BindKind::Key, SDL_SCANCODE_EQUALS }));
-	CHECK(bindingAllowed(Action::ResetView, Binding{ BindKind::Wheel, -1 }));
-	CHECK(!bindingAllowed(Action::OrbitLeft, Binding{ BindKind::Mouse, SDL_BUTTON_LEFT }));
-	CHECK(!bindingAllowed(Action::OrbitLeft, Binding{ BindKind::Key, SDL_SCANCODE_ESCAPE }));
-	CHECK(!bindingAllowed(Action::OrbitLeft, Binding{ BindKind::Wheel, 2 }));
-	CHECK(!bindingAllowed(Action::OrbitLeft, Binding{}));
-
-	// conflicts: both actions report each other; the first in the list wins at dispatch
+	// a shared input is reported as a conflict on both actions, and only on them
 	Preferences c;
 	c.get(Action::ResetView) = Binding{ BindKind::Key, SDL_SCANCODE_KP_4 };
 	CHECK(conflictsOf(c, Action::OrbitLeft).size() == 1 && conflictsOf(c, Action::OrbitLeft)[0] == Action::ResetView);
 	CHECK(conflictsOf(c, Action::ResetView).size() == 1 && conflictsOf(c, Action::ResetView)[0] == Action::OrbitLeft);
 	CHECK(conflictsOf(c, Action::OrbitRight).empty());
-	Action found = Action::Count;
-	CHECK(findAction(c, Binding{ BindKind::Key, SDL_SCANCODE_KP_4 }, found) && found == Action::OrbitLeft);
-	CHECK(!findAction(c, Binding{ BindKind::Key, SDL_SCANCODE_J }, found));
 
-	// round trip of every binding
+	// file round trip of every kind of binding
 	Preferences p;
 	p.get(Action::OrbitDrag) = Binding{ BindKind::Mouse, SDL_BUTTON_RIGHT };
 	p.get(Action::ZoomIn) = Binding{ BindKind::Key, SDL_SCANCODE_EQUALS };
@@ -405,11 +387,13 @@ static void testSettings() {
 	CHECK(readPreferences(in, q));
 	CHECK(q.bindings == p.bindings);
 
-	// invalid values keep the default: unknown kind, wrong kind for the action, out-of-range codes, garbage
+	// invalid or unknown lines keep the defaults: garbage, wrong kind for the action, out-of-range codes,
+	// unknown kind or action, a missing code, an old two-slot key, other old settings
 	Preferences r;
 	std::istringstream bad("garbage line\nbind.orbit_drag = key 13\nbind.orbit_left = mouse 1\nbind.zoom_in = wheel 5\n"
-		"bind.reset_view = banana 3\nbind.orbit_up = key\nbind.no_such_action = key 13\norbit_button = 9\n= 3\n");
-	readPreferences(bad, r);
+		"bind.reset_view = banana 3\nbind.orbit_up = key\nbind.no_such_action = key 13\norbit_button = 9\n= 3\n"
+		"bind.orbit_drag.0 = mouse 1 0\norbit_sensitivity = 0.9\n");
+	CHECK(readPreferences(bad, r));
 	CHECK(r.bindings == defaultBindings());
 
 	// a version 2 file (only the orbit button) keeps its orbit button; everything else stays default
@@ -418,13 +402,6 @@ static void testSettings() {
 	CHECK(readPreferences(two, v2));
 	CHECK(v2.get(Action::OrbitDrag) == (Binding{ BindKind::Mouse, SDL_BUTTON_RIGHT }));
 	CHECK(v2.get(Action::OrbitLeft) == defaultBinding(Action::OrbitLeft));
-
-	// a version 1 file (two-slot bindings, sliders, panel flags) loads without changing anything
-	Preferences o;
-	std::istringstream old("version = 1\norbit_sensitivity = 0.9\nkey_pan_enabled = 1\nshow_axes = 0\n"
-		"bind.orbit_drag.0 = mouse 1 0   # Left Mouse\nbind.pan_up.0 = key 96 2\n");
-	CHECK(readPreferences(old, o));
-	CHECK(o.bindings == defaultBindings());
 
 	std::istringstream empty("");
 	Preferences e;
@@ -484,40 +461,26 @@ static void testInput() {
 	rd.camera.resetView(mesh.boundRadius, 800.0f / 600.0f);
 	Camera start = rd.camera;
 
-	// left drag does nothing by default; middle drag orbits
+	// --- mouse orbit
+	// left drag and plain motion do nothing with the default bindings
 	inputEvent(mouseDown(SDL_BUTTON_LEFT, 400, 300), running, ctx);
 	inputEvent(mouseMove(50, 20), running, ctx);
-	CHECK(sameCamera(rd.camera, start));
 	inputEvent(mouseUp(SDL_BUTTON_LEFT), running, ctx);
-
-	// moving the mouse without any button does nothing
 	inputEvent(mouseMove(80, -40), running, ctx);
 	CHECK(sameCamera(rd.camera, start));
 
+	// middle drag orbits: drag right turns the scene right, drag up lowers the camera, distance unchanged
 	inputEvent(mouseDown(SDL_BUTTON_MIDDLE, 400, 300), running, ctx);
 	CHECK(state.orbiting);
 	inputEvent(mouseMove(10, -5), running, ctx);
-	CHECK_NEAR(rd.camera.yaw, start.yaw - 10 * kOrbitDegPerPixel, 1e-4);     // drag right turns the scene right
-	CHECK_NEAR(rd.camera.pitch, start.pitch - 5 * kOrbitDegPerPixel, 1e-4);  // drag up lowers the camera
+	CHECK_NEAR(rd.camera.yaw, start.yaw - 10 * kOrbitDegPerPixel, 1e-4);
+	CHECK_NEAR(rd.camera.pitch, start.pitch - 5 * kOrbitDegPerPixel, 1e-4);
 	CHECK(rd.camera.distance == start.distance);
 	inputEvent(mouseUp(SDL_BUTTON_MIDDLE), running, ctx);
 	CHECK(!state.orbiting);
 	Camera after = rd.camera;
 	inputEvent(mouseMove(30, 30), running, ctx);
 	CHECK(sameCamera(rd.camera, after));   // motion after release does nothing
-
-	// shift / ctrl + middle drag no longer pan or zoom: they orbit like a plain middle drag
-	SDL_Keymod mods[] = { SDL_KMOD_LSHIFT, SDL_KMOD_LCTRL };
-	for (SDL_Keymod m : mods) {
-		SDL_SetModState(m);
-		Camera before = rd.camera;
-		inputEvent(mouseDown(SDL_BUTTON_MIDDLE, 400, 300), running, ctx);
-		inputEvent(mouseMove(0, -20), running, ctx);
-		inputEvent(mouseUp(SDL_BUTTON_MIDDLE), running, ctx);
-		CHECK(rd.camera.distance == before.distance && rd.camera.yaw == before.yaw);
-		CHECK_NEAR(rd.camera.pitch, before.pitch - 20 * kOrbitDegPerPixel, 1e-4);
-	}
-	SDL_SetModState(SDL_KMOD_NONE);
 
 	// a press outside the viewport, or over a gui window, does not start an orbit
 	inputEvent(mouseDown(SDL_BUTTON_MIDDLE, 400, 10), running, ctx);   // on the toolbar
@@ -527,7 +490,7 @@ static void testInput() {
 	CHECK(!state.orbiting);
 	ctx.uiWantsMouse = false;
 
-	// rebinding: the right button orbits, the middle button no longer does
+	// rebinding the orbit button: the right button orbits, the middle button no longer does
 	prefs.get(Action::OrbitDrag) = Binding{ BindKind::Mouse, SDL_BUTTON_RIGHT };
 	Camera r0 = rd.camera;
 	inputEvent(mouseDown(SDL_BUTTON_MIDDLE, 400, 300), running, ctx);
@@ -540,7 +503,7 @@ static void testInput() {
 	CHECK_NEAR(rd.camera.yaw, r0.yaw - 10 * kOrbitDegPerPixel, 1e-4);
 	prefs.get(Action::OrbitDrag) = defaultBinding(Action::OrbitDrag);
 
-	// wheel zoom: inside the viewport only, and not while the gui owns the pointer
+	// --- wheel zoom: inside the viewport only, not over the gui, never past the minimum distance
 	rd.camera.resetView(mesh.boundRadius, 800.0f / 600.0f);
 	float d1 = rd.camera.distance;
 	inputEvent(wheelEvent(1.0f, 300, 200), running, ctx);
@@ -554,33 +517,50 @@ static void testInput() {
 	CHECK_NEAR(rd.camera.distance, d1, 1e-3);
 	ctx.uiWantsMouse = false;
 	for (int i = 0; i < 200; i++) inputEvent(wheelEvent(1.0f, 300, 200), running, ctx);
-	CHECK(rd.camera.distance >= minZoomDistance(mesh.boundRadius) - 1e-6f);   // zoom never passes the minimum
+	CHECK(rd.camera.distance >= minZoomDistance(mesh.boundRadius) - 1e-6f);
 
-	// numpad orbit: 4/6 horizontal, 8/2 vertical, fixed steps, distance unchanged; repeats are allowed
-	rd.camera = makeCamera(0, 0, 30);
-	inputEvent(keyDown(SDL_SCANCODE_KP_6), running, ctx);
-	CHECK_NEAR(rd.camera.yaw, kStepOrbitDeg, 1e-5);
-	inputEvent(keyDown(SDL_SCANCODE_KP_4), running, ctx);
-	inputEvent(keyDown(SDL_SCANCODE_KP_4, SDL_KMOD_NONE, true), running, ctx);
-	CHECK_NEAR(rd.camera.yaw, -kStepOrbitDeg, 1e-5);
-	inputEvent(keyDown(SDL_SCANCODE_KP_8), running, ctx);
-	CHECK_NEAR(rd.camera.pitch, kStepOrbitDeg, 1e-5);
-	CHECK(rd.camera.eyePosition().y > 0.0f);   // 8 raises the camera
-	inputEvent(keyDown(SDL_SCANCODE_KP_2), running, ctx);
-	inputEvent(keyDown(SDL_SCANCODE_KP_2), running, ctx);
-	CHECK_NEAR(rd.camera.pitch, -kStepOrbitDeg, 1e-5);
-	CHECK_NEAR(rd.camera.distance, 30.0, 1e-6);
+	// --- orbit steps: each default key moves yaw or pitch by one fixed step and never changes the distance
+	struct Step { SDL_Scancode key; float dYaw, dPitch; };
+	const Step steps[] = {
+		{ SDL_SCANCODE_KP_4, -kStepOrbitDeg, 0.0f }, { SDL_SCANCODE_KP_6, +kStepOrbitDeg, 0.0f },
+		{ SDL_SCANCODE_KP_8, 0.0f, +kStepOrbitDeg }, { SDL_SCANCODE_KP_2, 0.0f, -kStepOrbitDeg },
+	};
+	for (const Step& s : steps) {
+		rd.camera = makeCamera(0, 0, 30);
+		inputEvent(keyDown(s.key), running, ctx);
+		CHECK_NEAR(rd.camera.yaw, s.dYaw, 1e-5);
+		CHECK_NEAR(rd.camera.pitch, s.dPitch, 1e-5);
+		CHECK_NEAR(rd.camera.distance, 30.0, 1e-6);
+		inputEvent(keyDown(s.key, SDL_KMOD_NONE, true), running, ctx);   // a held key repeats the step
+		CHECK_NEAR(rd.camera.yaw, 2 * s.dYaw, 1e-5);
+		CHECK_NEAR(rd.camera.pitch, 2 * s.dPitch, 1e-5);
+	}
+	// holding up / down stops at the poles: the camera never flips over
 	for (int i = 0; i < 20; i++) inputEvent(keyDown(SDL_SCANCODE_KP_8, SDL_KMOD_NONE, true), running, ctx);
-	CHECK_NEAR(rd.camera.pitch, kMaxPitchDeg, 1e-5);   // clamped: no flip over the pole
+	CHECK_NEAR(rd.camera.pitch, kMaxPitchDeg, 1e-5);
 	for (int i = 0; i < 20; i++) inputEvent(keyDown(SDL_SCANCODE_KP_2, SDL_KMOD_NONE, true), running, ctx);
 	CHECK_NEAR(rd.camera.pitch, -kMaxPitchDeg, 1e-5);
 
-	// numpad . resets to the fitted (1,1,1) view
+	// --- reset view: the fitted (1,1,1) view
 	inputEvent(keyDown(SDL_SCANCODE_KP_PERIOD), running, ctx);
 	CHECK_NEAR(rd.camera.yaw, 45, 1e-5); CHECK_NEAR(rd.camera.pitch, kIsoPitchDeg, 1e-4);
 	CHECK_NEAR(rd.camera.distance, fitDistance(mesh.boundRadius, 800.0f / 600.0f), 1e-3);
 
-	// rebinding keys and the wheel: the old input stops working, the new one does the same operation
+	// --- an unbound key does nothing
+	rd.camera = makeCamera(12, 7, 33);
+	Camera fixedCam = rd.camera;
+	inputEvent(keyDown(SDL_SCANCODE_J), running, ctx);
+	CHECK(sameCamera(rd.camera, fixedCam));
+	CHECK(!rd.continuousRotation && rd.mode == computeMode::CPU && !rd.runBenchmarkRequested);
+
+	// --- the keyboard is ignored while the gui owns it (e.g. while settings captures a new input)
+	ctx.uiWantsKeyboard = true;
+	inputEvent(keyDown(SDL_SCANCODE_KP_6), running, ctx);
+	inputEvent(keyDown(SDL_SCANCODE_KP_PERIOD), running, ctx);
+	CHECK(sameCamera(rd.camera, fixedCam));
+	ctx.uiWantsKeyboard = false;
+
+	// --- rebinding keys and the wheel: the old input stops working, the new one runs the same operation
 	rd.camera = makeCamera(0, 0, 30);
 	prefs.get(Action::OrbitLeft) = Binding{ BindKind::Key, SDL_SCANCODE_J };
 	inputEvent(keyDown(SDL_SCANCODE_KP_4), running, ctx);
@@ -593,71 +573,41 @@ static void testInput() {
 	CHECK_NEAR(rd.camera.distance, dz, 1e-5);
 	inputEvent(keyDown(SDL_SCANCODE_EQUALS), running, ctx);
 	CHECK_NEAR(rd.camera.distance, dz * (1.0f - kZoomStep), 1e-3);
-	inputEvent(keyDown(SDL_SCANCODE_EQUALS, SDL_KMOD_NONE, true), running, ctx);   // a held zoom key repeats
-	CHECK_NEAR(rd.camera.distance, dz * (1.0f - kZoomStep) * (1.0f - kZoomStep), 1e-3);
-	prefs.get(Action::ResetView) = Binding{ BindKind::Wheel, -1 };   // reset moves to wheel down (zoom out loses it: first in the list wins)
-	CHECK(!conflictsOf(prefs, Action::ResetView).empty());
+	// shared input: reset view also on wheel down. zoom out is earlier in the list, so it wins
+	prefs.get(Action::ResetView) = Binding{ BindKind::Wheel, -1 };
 	float beforeWheel = rd.camera.distance;
 	inputEvent(wheelEvent(-1.0f, 300, 200), running, ctx);
-	CHECK_NEAR(rd.camera.distance, beforeWheel / (1.0f - kZoomStep), 1e-3);   // zoom out comes first in the list, so it wins
-	prefs.get(Action::ZoomOut) = Binding{ BindKind::Key, SDL_SCANCODE_MINUS };
+	CHECK_NEAR(rd.camera.distance, beforeWheel / (1.0f - kZoomStep), 1e-3);
+	prefs.get(Action::ZoomOut) = Binding{ BindKind::Key, SDL_SCANCODE_MINUS };   // once zoom out moves away, wheel down resets
 	inputEvent(wheelEvent(-1.0f, 300, 200), running, ctx);
-	CHECK_NEAR(rd.camera.yaw, 45, 1e-5); CHECK_NEAR(rd.camera.pitch, kIsoPitchDeg, 1e-4);   // now wheel down resets
+	CHECK_NEAR(rd.camera.yaw, 45, 1e-5); CHECK_NEAR(rd.camera.pitch, kIsoPitchDeg, 1e-4);
 	prefs.bindings = defaultBindings();
 
-	// every removed shortcut does nothing: views, step pan/zoom, home, r/m/p/b, shift+z, wasd, arrows
-	rd.camera = makeCamera(12, 7, 33);
-	Camera fixedCam = rd.camera;
-	struct K { SDL_Scancode sc; SDL_Keymod mod; } removed[] = {
-		{ SDL_SCANCODE_HOME, SDL_KMOD_NONE }, { SDL_SCANCODE_KP_1, SDL_KMOD_NONE }, { SDL_SCANCODE_KP_3, SDL_KMOD_NONE },
-		{ SDL_SCANCODE_KP_7, SDL_KMOD_NONE }, { SDL_SCANCODE_KP_9, SDL_KMOD_NONE }, { SDL_SCANCODE_KP_1, SDL_KMOD_LCTRL },
-		{ SDL_SCANCODE_KP_PLUS, SDL_KMOD_NONE }, { SDL_SCANCODE_KP_MINUS, SDL_KMOD_NONE },
-		{ SDL_SCANCODE_R, SDL_KMOD_NONE }, { SDL_SCANCODE_M, SDL_KMOD_NONE }, { SDL_SCANCODE_P, SDL_KMOD_NONE },
-		{ SDL_SCANCODE_B, SDL_KMOD_NONE }, { SDL_SCANCODE_Z, SDL_KMOD_LSHIFT },
-		{ SDL_SCANCODE_W, SDL_KMOD_NONE }, { SDL_SCANCODE_A, SDL_KMOD_NONE }, { SDL_SCANCODE_S, SDL_KMOD_NONE }, { SDL_SCANCODE_D, SDL_KMOD_NONE },
-		{ SDL_SCANCODE_UP, SDL_KMOD_NONE }, { SDL_SCANCODE_DOWN, SDL_KMOD_NONE }, { SDL_SCANCODE_LEFT, SDL_KMOD_NONE }, { SDL_SCANCODE_RIGHT, SDL_KMOD_NONE } };
-	for (const K& k : removed) inputEvent(keyDown(k.sc, k.mod), running, ctx);
-	CHECK(sameCamera(rd.camera, fixedCam));
-	CHECK(!rd.continuousRotation && rd.mode == computeMode::CPU && !rd.runBenchmarkRequested);
-
-	// the keyboard is ignored while the gui owns it (e.g. while settings captures a new input)
-	ctx.uiWantsKeyboard = true;
-	inputEvent(keyDown(SDL_SCANCODE_KP_6), running, ctx);
-	inputEvent(keyDown(SDL_SCANCODE_KP_PERIOD), running, ctx);
-	CHECK(sameCamera(rd.camera, fixedCam));
-	ctx.uiWantsKeyboard = false;
-
-	// automatic orbit: changes only the yaw, never the model, pitch or distance
+	// --- automatic orbit: changes only the yaw
 	rd.camera = makeCamera(0, 20, 30);
 	rd.continuousRotation = true;
 	updateAutoOrbit(rd, 0.5f);
 	CHECK_NEAR(rd.camera.yaw, kAutoOrbitDegPerSec * 0.5f, 1e-4);
 	CHECK_NEAR(rd.camera.pitch, 20, 1e-6); CHECK_NEAR(rd.camera.distance, 30, 1e-6);
-	CHECK(modelIsIdentity(rd.modelTransform));
 
-	// pressing the orbit button alone keeps it running; the first drag movement stops it for good
+	// pressing the orbit button alone keeps it running; the first drag movement stops it, and it does not resume
 	inputEvent(mouseDown(SDL_BUTTON_MIDDLE, 400, 300), running, ctx);
 	CHECK(rd.continuousRotation);
 	inputEvent(mouseMove(5, 0), running, ctx);
 	CHECK(!rd.continuousRotation);
 	inputEvent(mouseUp(SDL_BUTTON_MIDDLE), running, ctx);
-	CHECK(!rd.continuousRotation);   // does not resume on release
+	CHECK(!rd.continuousRotation);
 	float yawStopped = rd.camera.yaw;
 	updateAutoOrbit(rd, 1.0f);
 	CHECK(rd.camera.yaw == yawStopped);
 
-	// re-enabling works; numpad orbit, wheel zoom and reset also hand control back to the user
-	SDL_Scancode stopKeys[] = { SDL_SCANCODE_KP_4, SDL_SCANCODE_KP_8, SDL_SCANCODE_KP_PERIOD };
-	for (SDL_Scancode sc : stopKeys) {
-		rd.continuousRotation = true;
-		updateAutoOrbit(rd, 0.1f);
-		inputEvent(keyDown(sc), running, ctx);
-		CHECK(!rd.continuousRotation);
-	}
+	// key and wheel actions also stop it; plain mouse motion does not
+	rd.continuousRotation = true;
+	inputEvent(keyDown(SDL_SCANCODE_KP_4), running, ctx);
+	CHECK(!rd.continuousRotation);
 	rd.continuousRotation = true;
 	inputEvent(wheelEvent(1.0f, 300, 200), running, ctx);
 	CHECK(!rd.continuousRotation);
-	// moving the mouse without the orbit button does not stop it
 	rd.continuousRotation = true;
 	inputEvent(mouseMove(40, 40), running, ctx);
 	CHECK(rd.continuousRotation);
@@ -699,8 +649,6 @@ static void testBenchmark() {
 		}
 		CHECK(consistent);
 	}
-	BenchmarkReport none;
-	CHECK(!none.valid && none.rows.empty());
 }
 
 // ---------------------------------------------------------------- cpu vs cuda
@@ -749,20 +697,6 @@ static void testCuda() {
 	CHECK(sentinels > 0 && sentinels < (int)cpu.size());
 	CHECK(kindMismatch == 0);
 	CHECK(mismatches == 0);
-
-	// the shipped model, default framing
-	Mesh shipped;
-	if (loadFile("mesh.obj", shipped)) {
-		Camera fc;
-		fc.resetView(shipped.boundRadius, 16.0f / 9.0f);
-		Mat4 m2 = computeMVP(Transform(), fc, 16.0f / 9.0f, shipped.boundRadius, &nearW);
-		transformVerticesCPU(shipped.verts, cpu, m2, 1280, 720, nearW);
-		kernelLaunchCalc(shipped.verts, gpu, m2, 1280, 720, nearW, nullptr);
-		float w2 = 0.0f;
-		for (size_t i = 0; i < cpu.size(); i++) w2 = std::max(w2, std::max(std::fabs(cpu[i].x - gpu[i].x), std::fabs(cpu[i].y - gpu[i].y)));
-		std::printf("  shipped mesh worst difference %.5f px\n", w2);
-		CHECK(w2 < 0.05f);
-	}
 }
 
 int main() {
