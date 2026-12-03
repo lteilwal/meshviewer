@@ -59,7 +59,7 @@ Y is up. The world axes are drawn through the origin: X red, Y green, Z blue, wi
 
 ## Benchmark
 
-The benchmark compares end-to-end CPU and CUDA execution time, including GPU host-to-device transfers, kernel execution, and device-to-host transfers. Open **Info** and press **Run benchmark**; the window pauses while it runs, then the results table appears in the Info window (it is also printed to the console).
+The benchmark compares end-to-end CPU and CUDA execution time, including GPU host-to-device transfers, kernel execution, and device-to-host transfers. Open **Info** and press **Run benchmark**; the window pauses while it runs, then the results table appears in the Info window. Nothing is printed to the terminal except errors (for example a missing `mesh.obj` or a CUDA failure).
 
 The figures below were reported by the project author on their system and were not re-measured for this README: CUDA becomes competitive at around **50K vertices** and reaches approximately **2.56x end-to-end speedup at 500K vertices**. Results depend heavily on your GPU, build type and viewport size: in one Release run on the development machine the kernel alone was about 9x faster than the CPU at 500K vertices, but the full CUDA path (with transfers) was slightly slower than the CPU.
 

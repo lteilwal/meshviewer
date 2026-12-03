@@ -11,7 +11,6 @@
 #include "viewport.h"
 #include <SDL3/SDL.h>
 #include <chrono>
-#include <iostream>
 
 // initialize sdl, window, renderer, gui, preferences and load mesh file
 int SDLApp::launchWindow() {
@@ -46,22 +45,11 @@ int SDLApp::launchWindow() {
 	}
 
 	// saved input bindings; defaults if there is no file
-	bool prefsLoaded = loadPreferences(prefs);
+	loadPreferences(prefs);
 
+	// load errors (missing file, skipped faces) are reported on stderr by the loader; the info window shows the counts
 	std::string fileName = "mesh.obj";
 	loadFile(fileName, mesh);
-
-	// display startup banner and control instructions in console
-	std::cout << "MESHVIEWER\n";
-	std::cout << "mesh loaded: " << mesh.verts.size() << " vertices, " << mesh.edges.size() << " unique edges, "
-		<< mesh.faceCount << " faces\n";
-	std::cout << "preferences: " << (prefsLoaded ? "loaded from " : "defaults (will be saved to ") << preferencesPath() << (prefsLoaded ? "" : ")") << "\n";
-	auto in = [this](Action a) { return bindingName(prefs.get(a)); };
-	std::cout << "controls (change them in Settings): orbit = hold " << in(Action::OrbitDrag) << " and drag | zoom = "
-		<< in(Action::ZoomIn) << " / " << in(Action::ZoomOut) << " | orbit steps = " << in(Action::OrbitLeft) << ", "
-		<< in(Action::OrbitRight) << ", " << in(Action::OrbitUp) << ", " << in(Action::OrbitDown) << " | reset view = "
-		<< in(Action::ResetView) << "\n";
-	std::cout << "toolbar: Rotate (automatic camera orbit), Compute (CPU/CUDA), Info (mesh, profiler, benchmark), Settings\n";
 
 	runTick();
 

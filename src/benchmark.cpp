@@ -1,4 +1,4 @@
-// benchmark.cpp - cpu vs cuda vertex transform benchmark (results returned and printed to the console)
+// benchmark.cpp - cpu vs cuda vertex transform benchmark (results returned to the caller; the info window shows them)
 
 #include "benchmark.h"
 #include "calc.h"
@@ -6,8 +6,6 @@
 #include "renderdata.h"
 #include "kernelCalc.h"
 #include <cmath>
-#include <iomanip>
-#include <iostream>
 #include <string>
 
 // benchmark helper function for a specific vertex list
@@ -58,18 +56,6 @@ static BenchmarkRow benchmarkWorkload(const std::string& label, const std::vecto
 	row.d2hMs = avgD2H;
 	row.kernelSpeedup = kernelSpeedup;
 	row.totalSpeedup = totalSpeedup;
-
-	// print row of benchmark results
-	std::cout << std::left << std::setw(20) << label
-		<< std::right << std::setw(10) << verts.size()
-		<< std::setw(15) << std::fixed << std::setprecision(3) << avgCpu
-		<< std::setw(18) << std::fixed << std::setprecision(3) << avgGpuTotal
-		<< std::setw(13) << std::fixed << std::setprecision(3) << avgH2D
-		<< std::setw(15) << std::fixed << std::setprecision(3) << avgKernel
-		<< std::setw(13) << std::fixed << std::setprecision(3) << avgD2H
-		<< std::setw(17) << std::fixed << std::setprecision(2) << kernelSpeedup << "x"
-		<< std::setw(16) << std::fixed << std::setprecision(2) << totalSpeedup << "x"
-		<< "\n";
 	return row;
 }
 
@@ -84,23 +70,6 @@ BenchmarkReport runBenchmarkSuite(const Mesh& mesh, const rData& rd, int iterati
 	float aspect = (float)rd.w / (float)((rd.h > 0) ? rd.h : 1);
 	float nearW = 0.1f;
 	Mat4 mvp = computeMVP(rd.modelTransform, rd.camera, aspect, mesh.boundRadius, &nearW);
-
-	std::cout << "                             CPU vs CUDA BENCHMARK & PERFORMANCE PROFILE                                \n";
-	std::cout << "iterations per test: " << iterations << " | viewport size: " << rd.w << "x" << rd.h << "\n";
-	std::cout << "loaded mesh vertex count: " << mesh.verts.size() << " | edge count: " << mesh.edges.size() << "\n\n";
-
-	// print table header
-	std::cout << std::left << std::setw(20) << "workload"
-		<< std::right << std::setw(10) << "vertices"
-		<< std::setw(15) << "CPU (ms)"
-		<< std::setw(18) << "GPU total (ms)"
-		<< std::setw(13) << "H->D (ms)"
-		<< std::setw(15) << "Kernel (ms)"
-		<< std::setw(13) << "D->H (ms)"
-		<< std::setw(17) << "Kernel speedup"
-		<< std::setw(16) << "Total speedup"
-		<< "\n";
-	std::cout << std::string(137, '-') << "\n";
 
 	// benchmark loaded mesh
 	if (!mesh.verts.empty()) {
@@ -122,10 +91,6 @@ BenchmarkReport runBenchmarkSuite(const Mesh& mesh, const rData& rd, int iterati
 		std::string label = "synthetic (" + std::to_string(size / 1000) + "k)";
 		report.rows.push_back(benchmarkWorkload(label, syntheticVerts, mvp, rd.w, rd.h, nearW, iterations));
 	}
-
-	std::cout << "note: total speedup = cpu time / (h->d + kernel + d->h)\n";
-	std::cout << "note: kernel speedup = cpu time / kernel time\n";
-	std::cout.flush();
 
 	report.valid = true;
 	return report;

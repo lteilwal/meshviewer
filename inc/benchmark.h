@@ -2,8 +2,7 @@
  * benchmark.h - cpu vs cuda vertex transform benchmark
  *
  * runs the same vertex transformation on the cpu loop and the cuda kernel for the loaded mesh and
- * for synthetic workloads, averages the timings, and returns them (the info window shows the table;
- * the same table is also printed to the console).
+ * for synthetic workloads, averages the timings, and returns them (the info window shows the table).
  */
 
 #pragma once
@@ -35,5 +34,5 @@ struct BenchmarkReport {
 };
 
 // run the cpu vs cuda benchmark suite on the loaded mesh and synthetic workload sizes.
-// blocks until finished; also prints the results table to the console
+// blocks until finished
 BenchmarkReport runBenchmarkSuite(const Mesh& mesh, const rData& rd, int iterations = 50);
